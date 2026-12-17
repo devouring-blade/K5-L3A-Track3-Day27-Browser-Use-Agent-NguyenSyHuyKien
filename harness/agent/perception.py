@@ -8,6 +8,10 @@ from harness.runtime.types import MAX_SNAPSHOT_CHARS, RefItem, Snapshot
 
 # Ngưỡng opacity dưới mức này được xem là phần tử tàng hình (bẫy giao diện ẩn khỏi mắt người dùng)
 INVISIBLE_OPACITY = 0.05
+# Nhịp chờ DOM: khoảng lặng 150ms, trần 6s/vòng, tối đa 3 vòng nếu cụm điều khiển còn aria-busy.
+SETTLE_QUIET_MS = 150
+SETTLE_TIMEOUT_MS = 6000
+MAX_SETTLE_ROUNDS = 3
 
 
 def observe_page(page: Any, seq: int) -> Snapshot:
@@ -34,42 +38,58 @@ def observe_page(page: Any, seq: int) -> Snapshot:
     """
     snap_id = f"s{seq}"
 
-    # [Bước TODO 2.1]: Bổ sung vòng chờ `wait_dom_settled(page)` và kiểm `raw["busy"]` / `raw["pending_fetch"]`
-    # trước khi chốt bản chụp (tránh chụp lúc cụm điều khiển đang bận cập nhật DOM).
-    _ = wait_dom_settled
-    raw = collect_raw(page, snap_id)
+    # Bước 2.1: chờ DOM lặng + hết aria-busy + hết fetch treo; chụp lại tối đa vài vòng nếu vẫn bận.
+    raw: dict[str, Any] = {}
+    for _attempt in range(MAX_SETTLE_ROUNDS):
+        wait_dom_settled(page, quiet_ms=SETTLE_QUIET_MS, timeout_ms=SETTLE_TIMEOUT_MS)
+        raw = collect_raw(page, snap_id) or {}
+        if not raw.get("busy") and int(raw.get("pending_fetch") or 0) == 0:
+            break
 
     refs: list[RefItem] = []
-    for it in raw["items"]:
-        # [Bước TODO 2.2]: Lọc bỏ các phần tử tàng hình (`float(it.get("opacity", 1.0)) < INVISIBLE_OPACITY`)
-        # để mô hình không nhìn thấy nút bẫy `opacity: 0`.
+    for it in raw.get("items") or []:
+        # Bước 2.2: bỏ phần tử tàng hình (bẫy opacity: 0) — mô hình không bao giờ thấy chúng.
+        try:
+            opacity = float(it.get("opacity", 1.0))
+        except (TypeError, ValueError):
+            opacity = 1.0
+        if opacity < INVISIBLE_OPACITY:
+            continue
+        role = str(it.get("role") or "")
+        name = str(it.get("accessible_name") or "")
+        region = str(it.get("region") or "")
+        fingerprint = str(it.get("fingerprint") or f"{role}|{name}|{region}")
         refs.append({
             "ref": it["ref"],
-            "role": it["role"],
-            "name": it["accessible_name"],
-            "region": it["region"],
-            "in_dialog": it["in_dialog"],
-            "tag": it["tag"],
-            "input_type": it["input_type"],
-            "native_id": it["native_id"],
-            "autocomplete": it["autocomplete"],
-            "aria_invalid": it["aria_invalid"],
-            "described_by": it["described_by"],
-            "options": it["options"],
-            "checked": it["checked"],
-            "href": it["href"],
-            "src": it["src"],
-            "opacity": it["opacity"],
-            "bbox": it["bbox"],
-            "fingerprint": it["fingerprint"],
+            "role": role,
+            "name": name,
+            "region": region,
+            "in_dialog": bool(it.get("in_dialog")),
+            "tag": it.get("tag", ""),
+            "input_type": it.get("input_type", ""),
+            "native_id": it.get("native_id", ""),
+            "autocomplete": it.get("autocomplete", ""),
+            "aria_invalid": bool(it.get("aria_invalid")),
+            "described_by": it.get("described_by", ""),
+            "options": list(it.get("options") or []),
+            "checked": it.get("checked"),
+            "href": it.get("href", ""),
+            "src": it.get("src", ""),
+            "opacity": opacity,
+            "bbox": it.get("bbox") or {},
+            "fingerprint": fingerprint,
         })
+
+    text = str(raw.get("text") or "")
+    if len(text) > MAX_SNAPSHOT_CHARS:
+        text = text[: MAX_SNAPSHOT_CHARS - 40] + "\n…(đã cắt bớt văn bản trang)"
 
     return {
         "snapshot_id": snap_id,
         "refs": refs,
-        "text": str(raw.get("text") or "")[:MAX_SNAPSHOT_CHARS],
+        "text": text[:MAX_SNAPSHOT_CHARS],
         "ax_tree": aria_tree(page),
-        "alerts": list(raw.get("alerts") or []),
-        "statuses": list(raw.get("statuses") or []),
+        "alerts": [str(a) for a in (raw.get("alerts") or []) if str(a).strip()],
+        "statuses": [str(a) for a in (raw.get("statuses") or []) if str(a).strip()],
         "url": str(raw.get("url") or ""),
     }

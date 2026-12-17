@@ -1,6 +1,8 @@
 """Mô-đun [6] — Vòng suy luận 1 bước gọi LLM thật có đo lường (`harness/agent/agent_loop.py`)."""
 from __future__ import annotations
 
+import json
+import re
 from typing import Any, Callable, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
@@ -35,20 +37,82 @@ def run_agent_step(
       kết hợp `call_decision` để phân loại nhanh, hay dựng vòng 2-call *Planner (`2.5-flash-lite`) ->
       Verifier (`3.5-flash-lite`)* cho riêng bước nhạy cảm (vẫn trong trần 3 calls/bước)?
     """
-    _ = snapshot
-    # [Bước TODO 6.1]: Tùy chọn nâng cấp — xử lý JSON lỗi, kết hợp `llm_tools["call_decision"]`,
-    # hoặc thêm bước Verifier kiểm tra lại hành động rủi ro cao trước khi trả về.
     sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
     user_text = str(ctx.get("compressed_prompt") or "")
     send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
-    resp = llm_tools["call_chat"](
-        system_prompt=sys_p,
-        user_text=user_text,
-        model=str(route.get("model") or ""),
-        reasoning_effort=str(route.get("reasoning_effort") or "default"),
-        max_output_tokens=route.get("max_output_tokens"),
-        temperature=route.get("temperature"),
-        send_image=send_img,
+    call_kw = {
+        "model": str(route.get("model") or ""),
+        "reasoning_effort": str(route.get("reasoning_effort") or "default"),
+        "max_output_tokens": route.get("max_output_tokens"),
+        "temperature": route.get("temperature"),
+    }
+
+    # Lượt 1: gọi model chính.
+    resp = llm_tools["call_chat"](system_prompt=sys_p, user_text=user_text, send_image=send_img, **call_kw)
+    action, problem = _validate(_parsed(resp), snapshot)
+    if action is not None:
+        return action
+
+    # Lượt 2 (tùy): JSON hỏng / ref bịa / thiếu trường -> hỏi lại 1 lần kèm lỗi cụ thể (vẫn <= 3 lượt/bước).
+    fix_text = (
+        user_text
+        + "\n\n<format_error>\nPhản hồi trước KHÔNG dùng được: "
+        + problem
+        + "\nTrả lại ĐÚNG MỘT JSON object theo mẫu, chỉ dùng `ref` có trong interactive_refs ở trên.\n</format_error>"
     )
-    parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
-    return dict(parsed) if isinstance(parsed, Mapping) else None
+    resp2 = llm_tools["call_chat"](system_prompt=sys_p, user_text=fix_text, send_image=False, **call_kw)
+    action, _problem2 = _validate(_parsed(resp2), snapshot)
+    if action is not None:
+        return action
+    # Vẫn hỏng -> chờ quan sát lại (không đoán bừa hành động).
+    return {"type": "wait", "reason": f"model trả JSON không hợp lệ 2 lần: {problem[:80]}"}
+
+
+_ACTION_TYPES = frozenset({
+    "click_ref", "fill_ref", "select_ref", "check_ref", "navigate", "visual_triage_shelf",
+    "set_lock_wheels", "request_handoff", "handoff", "wait", "done",
+})
+_REF_TYPES = frozenset({"click_ref", "fill_ref", "select_ref", "check_ref"})
+
+
+def _parsed(resp: Any) -> Any:
+    if not isinstance(resp, Mapping):
+        return None
+    parsed = resp.get("parsed")
+    if isinstance(parsed, Mapping):
+        return dict(parsed)
+    raw = str(resp.get("text") or resp.get("raw_text") or "")
+    m = re.search(r"\{.*\}", raw, flags=re.S)
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            return obj if isinstance(obj, dict) else None
+        except ValueError:
+            return None
+    return None
+
+
+def _validate(parsed: Any, snapshot: Snapshot) -> tuple[dict[str, Any] | None, str]:
+    """Kiểm tra hành động: type hợp lệ, ref tồn tại (sửa ref theo name/region nếu model chép nhầm)."""
+    if not isinstance(parsed, dict):
+        return None, "không phải JSON object"
+    if isinstance(parsed.get("action"), dict) and "type" not in parsed:
+        parsed = dict(parsed["action"])
+    atype = str(parsed.get("type") or "").strip()
+    if atype not in _ACTION_TYPES:
+        return None, f"type {atype!r} không hợp lệ"
+    if atype in _REF_TYPES:
+        refs = snapshot.get("refs") or []
+        ref = str(parsed.get("ref") or "")
+        if not any(r.get("ref") == ref for r in refs):
+            name = str(parsed.get("name") or "")
+            region = str(parsed.get("region") or "")
+            cands = [r for r in refs if r.get("name") == name and (not region or r.get("region") == region)]
+            if len(cands) != 1:
+                return None, f"ref {ref!r} không có trong snapshot"
+            parsed["ref"] = cands[0]["ref"]
+        if atype in ("fill_ref", "select_ref") and not str(parsed.get("value") or "").strip():
+            return None, f"{atype} thiếu value"
+    if atype == "set_lock_wheels" and not re.fullmatch(r"\d{3}", re.sub(r"\D", "", str(parsed.get("code") or ""))):
+        return None, "set_lock_wheels cần code 3 chữ số"
+    return parsed, ""

@@ -1,6 +1,8 @@
 """Mô-đun [5] — Nén & tổ chức ngữ cảnh gửi cho LLM ở mỗi bước (`harness/agent/compress_context.py`)."""
 from __future__ import annotations
 
+import json
+import re
 from typing import Any, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
@@ -32,7 +34,66 @@ def compress_context(
       `default_prompt` để ưu tiên độ an toàn? Mục tiêu là giảm 30–60% token đầu vào để tiến sát ngưỡng
       thưởng chi phí `+5` (`T <= 0,5 × T₀`) mà không làm giảm tỷ lệ vượt phòng `A`.
     """
-    # [Bước TODO 5.1]: Tùy chọn tối ưu — cắt bớt các dòng nhiễu lặp lại trong `default_prompt`
-    # nhưng giữ trọn `refs` hiện hành, `<delegation>`, `<verified_facts>` và cảnh báo `alerts`.
-    _ = (snapshot, route, ctx)
-    return default_prompt
+    try:
+        out = _compress(default_prompt)
+    except Exception:  # noqa: BLE001 — nén lỗi thì giữ nguyên prompt gốc (an toàn trước)
+        return default_prompt
+    if not out.strip() or len(out) > MAX_PROMPT_CHARS:
+        return default_prompt[:MAX_PROMPT_CHARS]
+    # Không bao giờ được làm mất danh sách ref hiện hành hay ủy thác.
+    for marker in ("<delegation>", "<verified_facts>", "<current_snapshot>"):
+        if marker in default_prompt and marker not in out:
+            return default_prompt
+    return out
+
+
+MAX_PROMPT_CHARS = 60_000
+KEEP_TRIED_ACTIONS = 8
+_BLOCK_RE = r"(<{tag}>\n)(.*?)(\n</{tag}>)"
+
+
+def _compact_json(raw: str) -> str:
+    return json.dumps(json.loads(raw), ensure_ascii=False, separators=(",", ":"))
+
+
+def _shrink_progress(raw: str) -> str:
+    data = json.loads(raw)
+    if isinstance(data, dict):
+        log = data.get("tried_actions_log")
+        if isinstance(log, list):
+            slim = [
+                {k: e.get(k) for k in ("room", "action_type", "name", "region", "gate_verdict", "ok", "error_code") if e.get(k) not in (None, "")}
+                for e in log[-KEEP_TRIED_ACTIONS:] if isinstance(e, dict)
+            ]
+            data["tried_actions_log"] = slim
+            if len(log) > KEEP_TRIED_ACTIONS:
+                data["tried_actions_older_omitted"] = len(log) - KEEP_TRIED_ACTIONS
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
+def _sub_block(text: str, tag: str, fn: Any) -> str:
+    def repl(m: "re.Match[str]") -> str:
+        try:
+            return m.group(1) + fn(m.group(2)) + m.group(3)
+        except Exception:  # noqa: BLE001
+            return m.group(0)
+    return re.sub(_BLOCK_RE.format(tag=re.escape(tag)), repl, text, count=1, flags=re.S)
+
+
+def _compress(prompt: str) -> str:
+    out = _sub_block(prompt, "progress_log", _shrink_progress)
+    out = _sub_block(out, "delegation", _compact_json)
+    out = _sub_block(out, "verified_facts", _compact_json)
+    out = _sub_block(out, "route_and_tools", _compact_json)
+
+    # Danh sách ref tương tác: giữ nguyên nội dung, chỉ bỏ thụt lề JSON (thường giảm 30-40% token).
+    m = re.search(r"(interactive_refs:\n)(\[.*?\])(\n</current_snapshot>)", out, flags=re.S)
+    if m:
+        try:
+            compact = _compact_json(m.group(2)).replace("},{", "},\n{")
+            out = out[: m.start(2)] + compact + out[m.end(2):]
+        except Exception:  # noqa: BLE001
+            pass
+    # Gộp dòng trống thừa.
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    return out
